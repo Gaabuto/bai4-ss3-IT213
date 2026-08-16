@@ -1,0 +1,39 @@
+spring:
+  application:
+    name: rikkei-hr-etl
+
+  datasource:
+    url: jdbc:mysql://localhost:3307/rikkei_hr?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: root
+    # TEMPORARY: the MySQL container actually listening on 3307 in this environment is
+    # `sales_mysql` (root/123456), not a dedicated rikkei_hr instance on root/root. Revert to
+    # "root" once a real rikkei_hr docker-compose.yml exists matching the original spec.
+    password: 123456
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      # TEMPORARY: "update" so Hibernate creates candidates/candidate_skills for this smoke
+      # test. Revert to "validate" for real usage once schema is created via migration.
+      ddl-auto: update
+    show-sql: true
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+
+  ai:
+    openai:
+      # Set via env var, never commit a real key.
+      api-key: ${OPENAI_API_KEY:}
+      chat:
+        options:
+          model: gpt-4o-mini
+
+server:
+  port: 8080
+
+logging:
+  level:
+    org.hibernate.SQL: debug
+    org.springframework.ai: debug

@@ -1,0 +1,110 @@
+ HTTP CLIENT
+   │  POST /api/candidates/parse
+   │  Content-Type: text/plain
+   │  body: raw resume text
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateController.parse(String resumeText)                              │
+│   com.rikkei.hr.etl.controller                                            │
+│   → delegates straight to candidateETLService.processResume(resumeText)   │
+└───────────────────────────────────────────────────────────────────────────┘
+   │
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateETLService.processResume(String resumeText)                      │
+│   com.rikkei.hr.etl.service   —  NOT @Transactional                       │
+└───────────────────────────────────────────────────────────────────────────┘
+   │
+   │ ════════════════ 1. EXTRACT / TRANSFORM ═══════════════════════════════
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateETLService.extract(resumeText)            [private, no tx]       │
+│                                                                            │
+│   BeanOutputConverter<CandidateExtraction> outputConverter                │
+│         = new BeanOutputConverter<>(CandidateExtraction.class)            │
+│                                                                            │
+│   PromptTemplate(EXTRACTION_PROMPT)                                       │
+│         .create({resumeText, format: outputConverter.getFormat()})        │
+│         ──────────────────────────────► Prompt                           │
+│                                                                            │
+│   chatModel.call(prompt)  ────────────► ChatModel (Spring AI / OpenAI)   │
+│         │                                    │  network round-trip        │
+│         │                                    ▼  (no DB connection held)   │
+│         │                              ┌───────────────┐                  │
+│         │                              │  OpenAI API   │                  │
+│         │                              └───────┬───────┘                  │
+│         ◄──────────────────────────────────────┘                          │
+│   ChatResponse                                                            │
+│     .getResult().getOutput().getText()  ─► raw JSON string                │
+│                                                                            │
+│   outputConverter.convert(jsonString)   ─► CandidateExtraction record     │
+│         (fullName, phone, email, skills, yearsExperience)                 │
+└───────────────────────────────────────────────────────────────────────────┘
+   │  CandidateExtraction
+   │
+   │ ════════════════ 2. VALIDATE ═══════════════════════════════════════════
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateETLService.validate(extraction)           [private, no tx]       │
+│                                                                            │
+│   fullName blank?           ──► throw InvalidCandidateDataException ──┐   │
+│   email !matches EMAIL_REGEX? ─► throw InvalidCandidateDataException ─┤   │
+│   yearsExperience == null                                             │   │
+│      || yearsExperience < 0 ──► throw InvalidCandidateDataException ──┘   │
+│                                              │                            │
+│                                              ▼                            │
+│                     propagates up through processResume(),               │
+│                     UNCAUGHT here — no transaction is open yet,           │
+│                     so there is nothing to roll back.                    │
+│                     Caught only in CandidateController              │
+│                     .handleInvalidCandidateData() → HTTP 400.            │
+└───────────────────────────────────────────────────────────────────────────┘
+   │  (only reached if all three checks pass)
+   │
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateETLService.toEntity(extraction)           [private, no tx]       │
+│   new Candidate(fullName, phone, email, skills, yearsExperience)          │
+└───────────────────────────────────────────────────────────────────────────┘
+   │  Candidate (transient, no id yet)
+   │
+   │ ════════ back in processResume(): candidateWriter.save(candidate) ═════
+   ▼
+  ┌═══════════════════════ @TRANSACTIONAL BOUNDARY STARTS HERE ═══════════════════════┐
+  ║                                                                                     ║
+  ║  CandidateWriter.save(Candidate candidate)          [package-private, @Transactional]║
+  ║    com.rikkei.hr.etl.service                                                        ║
+  ║    — separate Spring bean, called from the service as a normal inter-bean call,     ║
+  ║      so it always goes through the transactional proxy (no self-invocation issue)   ║
+  ║                                                                                       ║
+  ║    ┌──────────────────────────────────────────────────────────────────────┐         ║
+  ║    │ candidateRepository.save(candidate)                                  │         ║
+  ║    │   com.rikkei.hr.etl.CandidateRepository extends JpaRepository        │         ║
+  ║    │                                                                      │         ║
+  ║    │   Candidate row  ─────► INSERT INTO candidates (...)                 │         ║
+  ║    │   skills list    ─────► INSERT INTO candidate_skills (...)           │         ║
+  ║    │        (via @ElementCollection / @CollectionTable)                   │         ║
+  ║    └───────────────────────────────┬──────────────────────────────────────┘         ║
+  ║                                    ▼                                                 ║
+  ║                          ┌───────────────────┐                                       ║
+  ║                          │   MySQL 8          │  jdbc:mysql://localhost:3307/rikkei_hr│
+  ║                          │   rikkei_hr schema  │                                       │
+  ║                          └───────────────────┘                                       ║
+  ║                                                                                       ║
+  ║  commit on success / rollback on any exception from save() (e.g. unique-email        ║
+  ║  constraint violation) — only this one INSERT is ever in scope to roll back.         ║
+  └═══════════════════════ @TRANSACTIONAL BOUNDARY ENDS HERE  ════════════════════════════┘
+   │
+   │  persisted Candidate (id populated)
+   ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ CandidateETLService.processResume(...) returns Candidate                  │
+│    → CandidateController.parse(...) returns Candidate                     │
+│    → Spring MVC serializes to JSON (produces = APPLICATION_JSON)          │
+└───────────────────────────────────────────────────────────────────────────┘
+   │
+   ▼
+ HTTP CLIENT
+   200 OK
+   { "id": ..., "fullName": ..., "phone": ..., "email": ...,
+     "skills": [...], "yearsExperience": ... }

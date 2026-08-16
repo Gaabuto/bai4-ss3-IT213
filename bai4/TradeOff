@@ -1,0 +1,51 @@
+Phân tích Trade-off: Vị trí đặt lệnh gọi ChatModel so với @Transactional trong CandidateETLService
+(Đối chiếu với code thực tế: CandidateETLService.extract() / validate() hiện đang chạy ngoài transaction, chỉ CandidateWriter.save() là @Transactional.)
+
+Phương án A — Gọi ChatModel BÊN TRONG @Transactional
+Giả sử gộp extract() + validate() + save() vào chung một method @Transactional.
+
+1. Connection pool (HikariCP)
+Ngay khi vào method @Transactional, Spring mở transaction; connection vật lý từ HikariCP sẽ bị "khoá" (checked-out) cho toàn bộ thời gian thực thi method, bao gồm cả thời gian chờ mạng của lệnh gọi OpenAI (thường 1–5s, có thể lên tới hàng chục giây khi bị throttle/retry).
+HikariCP mặc định maximumPoolSize = 10. Nếu có 10 request upload resume đến gần như đồng thời, cả 10 connection trong pool bị giữ chỉ để... chờ OpenAI trả JSON — không hề chạm tới DB trong lúc đó. Request thứ 11 trở đi sẽ phải xếp hàng chờ connectionTimeout (mặc định 30s) rồi văng lỗi Connection is not available, request timed out.
+Hệ quả nghiêm trọng hơn: các request không liên quan (ví dụ một API khác trong cùng service chỉ cần đọc DB nhanh) cũng bị ảnh hưởng dây chuyền vì pool cạn kiệt — một lệnh gọi LLM chậm làm "nghẽn" cả hệ thống ở tầng DB, dù bản chất nó chẳng liên quan gì tới DB.
+2. Rollback semantics
+Transaction manager (Spring JpaTransactionManager) chỉ kiểm soát tài nguyên transactional thực sự — ở đây là kết nối JDBC tới MySQL. Rollback chỉ có thể hoàn tác các câu lệnh SQL đã gửi trong transaction đó (INSERT/UPDATE/DELETE).
+Lệnh gọi chatModel.call(prompt) là một HTTP call ra ngoài (side effect không thuộc transaction): request đã gửi đi, OpenAI đã xử lý, token đã bị tính phí, response đã nhận về — không có "rollback" nào cho việc này. Không tồn tại compensating action tự động.
+Vậy nếu đặt LLM call trong transaction, ta tạo ra ảo giác "an toàn" (atomic), nhưng thực chất chỉ đạt được atomicity cho phần DB, còn phần external side-effect (chi phí gọi API, rate-limit quota đã tiêu) là không thể đảo ngược. Tệ hơn: nếu save() fail sau khi đã gọi LLM thành công (ví dụ vi phạm unique constraint trên email), request đó vừa tốn tiền gọi LLM, vừa không lưu được gì — lãng phí thuần tuý, không có lợi ích atomicity nào bù lại.
+3. Transaction timeout mismatch
+Độ trễ mạng của LLM API là không thể dự đoán (phụ thuộc provider, rate-limit, retry nội bộ của SDK, cold start...), trong khi transaction DB được thiết kế để ngắn và có timeout chặt (HikariCP connectionTimeout 30s, MySQL innodb_lock_wait_timeout mặc định 50s).
+Để "chịu được" tail-latency của LLM (có thể 20–30s khi bị throttle), bắt buộc phải nới @Transactional(timeout = ...) lên rất lớn — điều này đi ngược nguyên tắc thiết kế transaction (transaction càng dài, khả năng đụng độ khoá row/table với transaction khác càng cao).
+Bản chất đây là việc gộp hai SLA hoàn toàn khác nhau (gọi API bên thứ 3 vs. ghi DB nội bộ) vào chung một boundary, khiến việc cấu hình timeout trở thành bài toán không có đáp án đúng: đặt ngắn thì DB write hợp lệ cũng bị huỷ oan vì LLM chậm; đặt dài thì risk giữ connection/khoá kéo dài tăng vọt khi tải cao.
+Pros / Cons — Phương án A
+Ưu điểm	Nhược điểm
+Code gộp lại trông "gọn" hơn (ít method/class hơn)	Giữ connection pool trong lúc chờ mạng → dễ cạn pool khi tải đồng thời
+—	Rollback không "undo" được lệnh gọi LLM đã thực thi/tính phí
+—	Timeout transaction phải nới rộng để chịu tail-latency mạng → tăng rủi ro lock contention
+—	Một lỗi validate (fail nhanh, thuần in-memory) cũng vô tình "mở" một transaction không cần thiết
+Phương án B — Gọi ChatModel BÊN NGOÀI @Transactional (đúng như code hiện tại)
+extract() và validate() chạy hoàn toàn không có transaction; chỉ CandidateWriter.save() — một method riêng, chỉ gồm repository.save() — là @Transactional.
+
+1. Connection pool (HikariCP)
+Connection chỉ được lấy từ pool tại thời điểm gọi CandidateWriter.save(), tức sau khi đã có kết quả LLM và đã validate xong. Thời gian giữ connection ≈ thời gian thực thi 1–2 câu INSERT (candidates + candidate_skills) — thường chỉ vài millisecond.
+Với cùng kịch bản 10+ request đồng thời, LLM call (chậm) chạy song song ngoài pool, không chiếm connection nào; chỉ khi tới bước save (rất nhanh) mới "chạm" pool trong khoảnh khắc ngắn. Pool gần như không bao giờ là bottleneck trong kiến trúc này, kể cả khi throughput lệnh gọi LLM tăng cao.
+2. Rollback semantics
+Vì LLM call và validate nằm ngoài transaction, không có transaction nào tồn tại khi các bước đó chạy → không có gì để rollback nếu chúng fail (validate fail chỉ ném InvalidCandidateDataException, không đụng DB).
+Transaction chỉ bao đúng 1 statement nghiệp vụ (repository.save()), nên rollback semantics cực kỳ rõ ràng: nếu save() lỗi (ví dụ trùng email), chỉ đúng câu INSERT đó bị huỷ, không có trạng thái lửng lơ (partial state) nào khác trong DB.
+Việc "lãng phí" một lệnh gọi LLM khi validate fail vẫn xảy ra (chi phí gọi API không tránh được ở tầng service này), nhưng ít nhất nó không kéo theo bất kỳ hệ luỵ nào ở tầng DB/connection — tách bạch rõ hai loại rủi ro.
+3. Transaction timeout mismatch
+Transaction giờ chỉ cần timeout đủ cho một INSERT đơn giản (mặc định là quá đủ, thậm chí không cần set timeout tuỳ chỉnh). Độ trễ bất định của mạng LLM hoàn toàn nằm ngoài phạm vi transaction, nên không còn xung đột giữa "SLA mạng" và "SLA DB".
+Có thể áp dụng timeout/retry riêng cho lệnh gọi LLM (ví dụ qua cấu hình client OpenAI hoặc Resilience4j) mà không ảnh hưởng gì tới cấu hình transaction DB — hai mối quan tâm được tách độc lập, dễ tune, dễ debug.
+Pros / Cons — Phương án B
+Ưu điểm	Nhược điểm
+Connection pool chỉ bị giữ trong thời gian rất ngắn (chỉ lúc save) → chống pool exhaustion tốt	Cần thêm 1 class collaborator (CandidateWriter) để tránh vấn đề self-invocation của proxy — thêm một chút boilerplate
+Rollback scope rõ ràng, chỉ bao đúng phần DB có thể hoàn tác được	Vẫn "lãng phí" lệnh gọi LLM nếu validate fail sau đó (nhưng không có cách nào tránh 100% điều này ở bất kỳ phương án nào)
+Transaction timeout không phải gánh độ trễ bất định của mạng ngoài	Nếu cần đảm bảo atomicity thực sự giữa "đã gọi LLM" và "đã lưu DB" (ví dụ không muốn mất kết quả extract khi save fail), cần thêm cơ chế ngoài transaction (outbox/retry queue) — nhưng đây là vấn đề khác, không giải quyết được bằng cách gộp vào 1 transaction dù đặt ở đâu
+4. Khuyến nghị cuối cùng
+Giữ nguyên cách tổ chức hiện tại của code: ChatModel call + validate nằm ngoài @Transactional, transaction chỉ bao đúng bước lưu DB (Phương án B).
+
+Lý do:
+
+Connection pool là tài nguyên hữu hạn dùng chung cho toàn bộ ứng dụng — độ trễ mạng của một API bên thứ ba (LLM) là biến số nằm ngoài tầm kiểm soát của mình, không nên đánh đổi bằng tài nguyên nội bộ (DB connection) mà mọi request khác trong hệ thống đều phụ thuộc vào.
+Transaction rollback không phải là cơ chế "undo" vạn năng — nó chỉ hoàn tác được thứ mà transaction manager thực sự quản lý (SQL statements). Việc bọc một external HTTP call vào trong transaction không mang lại atomicity thật sự, chỉ tạo cảm giác an toàn giả và kéo dài thời gian giữ connection một cách vô ích.
+Tách SLA mạng ra khỏi SLA DB giúp cấu hình timeout của cả hai phía đơn giản, đúng bản chất, và dễ mở rộng sau này (ví dụ thêm retry/circuit-breaker riêng cho LLM call mà không đụng gì tới transaction DB).
+Cái giá phải trả — thêm class CandidateWriter để né self-invocation — là chi phí kiến trúc rất nhỏ so với lợi ích về độ ổn định của connection pool dưới tải đồng thời, vốn là rủi ro nghiêm trọng và khó chẩn đoán nhất trong số các lựa chọn.
